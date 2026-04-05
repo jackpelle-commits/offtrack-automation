@@ -4,6 +4,7 @@
 import os
 import sys
 import requests
+from html.parser import HTMLParser
 
 BEEHIIV_API_KEY = os.environ["BEEHIIV_API_KEY"]
 BEEHIIV_PUB_ID = "pub_054d74da-3c3d-4cda-8a2c-bae57068ded5"
@@ -53,6 +54,7 @@ def get_beehiiv_post(post_id):
     r = requests.get(
         f"{BEEHIIV_BASE}/publications/{BEEHIIV_PUB_ID}/posts/{post_id}",
         headers=beehiiv_headers(),
+        params=[("expand[]", "free_web_content"), ("expand[]", "free_email_content")],
         timeout=30,
     )
     r.raise_for_status()
@@ -82,6 +84,111 @@ def get_existing_beehiiv_ids():
     return ids
 
 
+def html_to_notion_blocks(html_content):
+    """Convert HTML to Notion paragraph/heading blocks."""
+
+    class Parser(HTMLParser):
+        def __init__(self):
+            super().__init__()
+            self.blocks = []
+            self._buf = []
+            self._tag = None
+            self._skip = False
+            self._SKIP_TAGS = {"script", "style", "head"}
+            self._BLOCK_TAGS = {"p", "div", "li", "blockquote", "td", "th"}
+            self._HEADING_TAGS = {"h1", "h2", "h3", "h4"}
+
+        def _flush(self, block_type="paragraph"):
+            text = "".join(self._buf).strip()
+            self._buf = []
+            if not text:
+                return
+            # Notion max 2000 chars per rich_text block
+            for chunk in [text[i : i + 2000] for i in range(0, len(text), 2000)]:
+                if block_type.startswith("heading"):
+                    self.blocks.append(
+                        {
+                            "object": "block",
+                            "type": block_type,
+                            block_type: {
+                                "rich_text": [
+                                    {"type": "text", "text": {"content": chunk}}
+                                ]
+                            },
+                        }
+                    )
+                else:
+                    self.blocks.append(
+                        {
+                            "object": "block",
+                            "type": "paragraph",
+                            "paragraph": {
+                                "rich_text": [
+                                    {"type": "text", "text": {"content": chunk}}
+                                ]
+                            },
+                        }
+                    )
+
+        def handle_starttag(self, tag, attrs):
+            self._tag = tag
+            if tag in self._SKIP_TAGS:
+                self._skip = True
+
+        def handle_endtag(self, tag):
+            if tag in self._SKIP_TAGS:
+                self._skip = False
+            if tag in self._BLOCK_TAGS:
+                self._flush("paragraph")
+            elif tag in self._HEADING_TAGS:
+                level = min(int(tag[1]), 3)
+                self._flush(f"heading_{level}")
+            self._tag = None
+
+        def handle_data(self, data):
+            if not self._skip:
+                self._buf.append(data)
+
+    parser = Parser()
+    parser.feed(html_content)
+    parser._flush()  # flush any trailing text
+    return parser.blocks
+
+
+def extract_html_content(post):
+    """Try multiple paths to find HTML content in the beehiiv post object."""
+    content = post.get("content") or {}
+    if isinstance(content, dict):
+        # beehiiv v2: content.free.web or content.free.email
+        free = content.get("free") or {}
+        for key in ("web", "email"):
+            html = free.get(key)
+            if html:
+                return html
+        # fallback older structure
+        for key in ("web", "email", "rss"):
+            section = content.get(key) or {}
+            html = section.get("html") or section.get("content")
+            if html:
+                return html
+        if content.get("html"):
+            return content["html"]
+    return post.get("html") or post.get("web_html") or ""
+
+
+def append_blocks_to_page(page_id, blocks):
+    """Append blocks to a Notion page in batches of 100."""
+    for i in range(0, len(blocks), 100):
+        chunk = blocks[i : i + 100]
+        r = requests.patch(
+            f"{NOTION_BASE}/blocks/{page_id}/children",
+            headers=notion_headers(),
+            json={"children": chunk},
+            timeout=30,
+        )
+        r.raise_for_status()
+
+
 def create_notion_page(post):
     title = post.get("title", "Untitled")
     subtitle = post.get("subtitle") or ""
@@ -109,7 +216,16 @@ def create_notion_page(post):
         timeout=30,
     )
     r.raise_for_status()
-    return r.json()
+    page = r.json()
+
+    # Write post content as Notion blocks
+    html = extract_html_content(post)
+    if html:
+        blocks = html_to_notion_blocks(html)
+        if blocks:
+            append_blocks_to_page(page["id"], blocks)
+
+    return page
 
 
 def main():
