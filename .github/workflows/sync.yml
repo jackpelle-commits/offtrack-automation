@@ -2,7 +2,7 @@ name: Sync beehiiv → Notion
 
 on:
   schedule:
-    - cron: "0 8 * * 1"  # Every Monday at 8am UTC (9am Rome CET)
+    - cron: "0 8 * * 3"  # Every Wednesday at 8am UTC (9am Rome CET)
   workflow_dispatch:       # Manual trigger from GitHub UI
 
 jobs:
